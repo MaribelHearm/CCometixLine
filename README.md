@@ -221,6 +221,18 @@ Shows simplified Claude model names:
 
 Token usage percentage based on transcript analysis with context limit tracking.
 
+The context window segment supports optional settings under its `options` table:
+
+```toml
+[[segments]]
+id = "context_window"
+# Default: read the latest assistant message usage from the transcript.
+# Use "transcript_size" when your provider reports inflated usage values.
+options = { token_source = "transcript_size", history_fallback = false }
+```
+
+You can also set `CCLINE_CONTEXT_TOKEN_SOURCE=transcript_size` or `CCLINE_CONTEXT_HISTORY_FALLBACK=1` to override these options per shell session.
+
 ## Configuration
 
 CCometixLine supports full configuration via TOML files and interactive TUI:

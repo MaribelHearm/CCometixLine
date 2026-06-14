@@ -213,6 +213,18 @@ ccline --patch ~/.local/share/fnm/node-versions/v24.4.1/installation/lib/node_mo
 
 基于转录文件分析的令牌使用百分比，包含上下文限制跟踪。
 
+上下文窗口段落支持在 `options` 中配置：
+
+```toml
+[[segments]]
+id = "context_window"
+# 默认读取 transcript 中最后一条 assistant 消息的 usage。
+# 如果你的 provider 上报的 usage 会虚高，可以使用 "transcript_size"。
+options = { token_source = "transcript_size", history_fallback = false }
+```
+
+也可以通过 `CCLINE_CONTEXT_TOKEN_SOURCE=transcript_size` 或 `CCLINE_CONTEXT_HISTORY_FALLBACK=1` 在单个 shell 会话中覆盖这些选项。
+
 ## 配置
 
 CCometixLine 支持通过 TOML 文件和交互式 TUI 进行完整配置：

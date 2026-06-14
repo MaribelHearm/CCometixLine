@@ -5,12 +5,69 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-#[derive(Default)]
-pub struct ContextWindowSegment;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextTokenSource {
+    Usage,
+    TranscriptSize,
+}
+
+impl ContextTokenSource {
+    fn from_option(value: Option<&serde_json::Value>) -> Self {
+        match value.and_then(|v| v.as_str()) {
+            Some("transcript_size") | Some("file_size") => Self::TranscriptSize,
+            _ => Self::Usage,
+        }
+    }
+
+    fn from_env() -> Option<Self> {
+        match std::env::var("CCLINE_CONTEXT_TOKEN_SOURCE").ok()?.as_str() {
+            "transcript_size" | "file_size" => Some(Self::TranscriptSize),
+            "usage" => Some(Self::Usage),
+            _ => None,
+        }
+    }
+}
+
+fn bool_from_env(name: &str) -> Option<bool> {
+    match std::env::var(name).ok()?.as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+pub struct ContextWindowSegment {
+    token_source: ContextTokenSource,
+    history_fallback: bool,
+}
+
+impl Default for ContextWindowSegment {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl ContextWindowSegment {
     pub fn new() -> Self {
-        Self
+        Self {
+            token_source: ContextTokenSource::from_env().unwrap_or(ContextTokenSource::Usage),
+            history_fallback: bool_from_env("CCLINE_CONTEXT_HISTORY_FALLBACK").unwrap_or(false),
+        }
+    }
+
+    pub fn from_options(options: &HashMap<String, serde_json::Value>) -> Self {
+        Self {
+            token_source: ContextTokenSource::from_env()
+                .unwrap_or_else(|| ContextTokenSource::from_option(options.get("token_source"))),
+            history_fallback: bool_from_env("CCLINE_CONTEXT_HISTORY_FALLBACK").unwrap_or_else(
+                || {
+                    options
+                        .get("history_fallback")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                },
+            ),
+        }
     }
 
     /// Get context limit for the specified model
@@ -25,7 +82,11 @@ impl Segment for ContextWindowSegment {
         // Dynamically determine context limit based on current model ID
         let context_limit = Self::get_context_limit_for_model(&input.model.id);
 
-        let context_used_token_opt = parse_transcript_usage(&input.transcript_path);
+        let context_used_token_opt = parse_transcript_usage(
+            &input.transcript_path,
+            self.token_source,
+            self.history_fallback,
+        );
 
         let (percentage_display, tokens_display) = match context_used_token_opt {
             Some(context_used_token) => {
@@ -83,17 +144,21 @@ impl Segment for ContextWindowSegment {
     }
 }
 
-fn parse_transcript_usage<P: AsRef<Path>>(transcript_path: P) -> Option<u32> {
+fn parse_transcript_usage<P: AsRef<Path>>(
+    transcript_path: P,
+    token_source: ContextTokenSource,
+    history_fallback: bool,
+) -> Option<u32> {
     let path = transcript_path.as_ref();
 
     // Try to parse from current transcript file
-    if let Some(usage) = try_parse_transcript_file(path) {
+    if let Some(usage) = try_parse_transcript_file(path, token_source) {
         return Some(usage);
     }
 
     // If file doesn't exist, try to find usage from project history
-    if !path.exists() {
-        if let Some(usage) = try_find_usage_from_project_history(path) {
+    if history_fallback && !path.exists() {
+        if let Some(usage) = try_find_usage_from_project_history(path, token_source) {
             return Some(usage);
         }
     }
@@ -101,7 +166,24 @@ fn parse_transcript_usage<P: AsRef<Path>>(transcript_path: P) -> Option<u32> {
     None
 }
 
-fn try_parse_transcript_file(path: &Path) -> Option<u32> {
+fn try_parse_transcript_file(path: &Path, token_source: ContextTokenSource) -> Option<u32> {
+    match token_source {
+        ContextTokenSource::Usage => try_parse_transcript_usage_file(path),
+        ContextTokenSource::TranscriptSize => estimate_transcript_tokens(path),
+    }
+}
+
+fn estimate_transcript_tokens(path: &Path) -> Option<u32> {
+    let bytes = fs::metadata(path).ok()?.len();
+    if bytes == 0 {
+        return None;
+    }
+
+    let token_count = bytes.div_ceil(4).min(u64::from(u32::MAX));
+    Some(token_count as u32)
+}
+
+fn try_parse_transcript_usage_file(path: &Path) -> Option<u32> {
     let file = fs::File::open(path).ok()?;
     let reader = BufReader::new(file);
     let lines: Vec<String> = reader
@@ -233,7 +315,10 @@ fn find_assistant_message_by_uuid(lines: &[String], target_uuid: &str) -> Option
     None
 }
 
-fn try_find_usage_from_project_history(transcript_path: &Path) -> Option<u32> {
+fn try_find_usage_from_project_history(
+    transcript_path: &Path,
+    token_source: ContextTokenSource,
+) -> Option<u32> {
     let project_dir = transcript_path.parent()?;
 
     // Find the most recent session file in the project directory
@@ -263,10 +348,80 @@ fn try_find_usage_from_project_history(transcript_path: &Path) -> Option<u32> {
 
     // Try to find usage from the most recent session
     for session_path in &session_files {
-        if let Some(usage) = try_parse_transcript_file(session_path) {
+        if let Some(usage) = try_parse_transcript_file(session_path, token_source) {
             return Some(usage);
         }
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestFile {
+        path: PathBuf,
+    }
+
+    impl TestFile {
+        fn new(content: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("ccline-context-{unique}.jsonl"));
+            let mut file = fs::File::create(&path).unwrap();
+            file.write_all(content.as_bytes()).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn usage_token_source_reads_latest_assistant_usage() {
+        let transcript = TestFile::new(
+            r#"{"type":"assistant","message":{"usage":{"input_tokens":100,"cache_creation_input_tokens":5,"cache_read_input_tokens":7,"output_tokens":3}}}"#,
+        );
+
+        let usage = parse_transcript_usage(&transcript.path, ContextTokenSource::Usage, false);
+
+        assert_eq!(usage, Some(115));
+    }
+
+    #[test]
+    fn transcript_size_token_source_estimates_from_file_size() {
+        let transcript = TestFile::new("123456789");
+
+        let usage =
+            parse_transcript_usage(&transcript.path, ContextTokenSource::TranscriptSize, false);
+
+        assert_eq!(usage, Some(3));
+    }
+
+    #[test]
+    fn missing_transcript_does_not_fallback_by_default() {
+        let path = std::env::temp_dir().join("ccline-missing-transcript.jsonl");
+
+        let usage = parse_transcript_usage(&path, ContextTokenSource::Usage, false);
+
+        assert_eq!(usage, None);
+    }
+
+    #[test]
+    fn token_source_option_supports_transcript_size_aliases() {
+        assert_eq!(
+            ContextTokenSource::from_option(Some(&serde_json::Value::String(
+                "file_size".to_string()
+            ))),
+            ContextTokenSource::TranscriptSize
+        );
+    }
 }

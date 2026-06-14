@@ -486,7 +486,7 @@ pub fn collect_all_segments(
                 segment.collect(input)
             }
             crate::config::SegmentId::ContextWindow => {
-                let segment = ContextWindowSegment::new();
+                let segment = ContextWindowSegment::from_options(&segment_config.options);
                 segment.collect(input)
             }
             crate::config::SegmentId::Usage => {
