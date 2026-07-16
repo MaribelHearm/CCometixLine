@@ -12,11 +12,30 @@ pub struct ModelConfig {
     pub context_modifiers: Vec<ContextModifier>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModifierPolicy {
+    /// Apply matching context modifiers to this model entry.
+    #[default]
+    Inherit,
+    /// Keep this model entry's display name and context limit unchanged.
+    Ignore,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelEntry {
     pub pattern: String,
     pub display_name: String,
     pub context_limit: u32,
+    #[serde(default)]
+    pub modifier_policy: ModifierPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedModel {
+    display_name: Option<String>,
+    context_limit: u32,
+    modifier_suffix: Option<String>,
 }
 
 /// Context modifier that overrides context limits and appends a suffix to display names.
@@ -166,69 +185,63 @@ impl ModelConfig {
     }
 
     /// Resolve a model ID in a single pass through all matching layers.
-    /// Returns `(display_name, context_limit, modifier_suffix)`.
     ///
-    /// Matching priority for display_name:
-    ///   1. User/built-in model entries (simple substring match)
-    ///   2. Built-in Claude model families (regex with version extraction)
-    ///   3. None (caller should use upstream fallback)
-    ///
-    /// Matching priority for context_limit:
-    ///   1. Context modifiers (e.g., `[1m]` → 1M) — highest priority
-    ///   2. Model entries / built-in families (from whichever matched display_name)
-    ///   3. Default (200k)
-    fn resolve(&self, model_id: &str) -> (Option<String>, u32, Option<String>) {
+    /// Explicit model entries may opt out of context modifiers. Built-in model
+    /// families and entries using the default policy retain the original behavior.
+    fn resolve(&self, model_id: &str) -> ResolvedModel {
         let model_lower = model_id.to_lowercase();
 
-        // Phase 1: Find base display name and its context_limit
-        let (base_name, base_limit) = self
+        let entry = self
             .model_entries
             .iter()
-            .find(|e| model_lower.contains(&e.pattern.to_lowercase()))
-            .map(|e| (Some(e.display_name.clone()), Some(e.context_limit)))
-            .unwrap_or_else(|| {
-                Self::match_builtin_family(model_id)
-                    .map(|(name, limit)| (Some(name), Some(limit)))
-                    .unwrap_or((None, None))
-            });
+            .find(|entry| model_lower.contains(&entry.pattern.to_lowercase()));
 
-        // Phase 2: Find matching context modifier (independent of model identity)
+        let (base_name, base_limit, modifier_policy) = if let Some(entry) = entry {
+            (
+                Some(entry.display_name.clone()),
+                Some(entry.context_limit),
+                entry.modifier_policy,
+            )
+        } else {
+            Self::match_builtin_family(model_id)
+                .map(|(name, limit)| (Some(name), Some(limit), ModifierPolicy::Inherit))
+                .unwrap_or((None, None, ModifierPolicy::Inherit))
+        };
+
         let modifier = self
             .context_modifiers
             .iter()
-            .find(|m| model_lower.contains(&m.pattern.to_lowercase()));
+            .find(|modifier| model_lower.contains(&modifier.pattern.to_lowercase()))
+            .filter(|_| modifier_policy == ModifierPolicy::Inherit);
 
-        // Compose display name with modifier suffix
         let display_name = match (&base_name, modifier) {
-            (Some(name), Some(m)) => Some(format!("{}{}", name, m.display_suffix)),
+            (Some(name), Some(modifier)) => Some(format!("{}{}", name, modifier.display_suffix)),
             (Some(name), None) => Some(name.clone()),
             (None, _) => None,
         };
 
-        // Context limit: modifier overrides base
-        let context_limit = modifier
-            .map(|m| m.context_limit)
-            .or(base_limit)
-            .unwrap_or(200_000);
-
-        let modifier_suffix = modifier.map(|m| m.display_suffix.clone());
-
-        (display_name, context_limit, modifier_suffix)
+        ResolvedModel {
+            display_name,
+            context_limit: modifier
+                .map(|modifier| modifier.context_limit)
+                .or(base_limit)
+                .unwrap_or(200_000),
+            modifier_suffix: modifier.map(|modifier| modifier.display_suffix.clone()),
+        }
     }
 
     /// Get context limit for a model based on ID pattern matching.
     /// Priority: context modifiers > model entries > built-in families > default (200k).
     pub fn get_context_limit(&self, model_id: &str) -> u32 {
-        let (_, limit, _) = self.resolve(model_id);
-        limit
+        self.resolve(model_id).context_limit
     }
 
     /// Try to get context limit for a model, returns None if no match found.
     /// Returns `Some(limit)` if any layer matched (modifier, entry, or builtin family).
     pub fn try_get_context_limit(&self, model_id: &str) -> Option<u32> {
-        let (display_name, limit, modifier_suffix) = self.resolve(model_id);
-        if display_name.is_some() || modifier_suffix.is_some() {
-            Some(limit)
+        let resolved = self.resolve(model_id);
+        if resolved.display_name.is_some() || resolved.modifier_suffix.is_some() {
+            Some(resolved.context_limit)
         } else {
             None
         }
@@ -238,16 +251,14 @@ impl ModelConfig {
     /// Composes base name with any matching context modifier suffix.
     /// Returns None if nothing matches (caller should use upstream fallback display_name).
     pub fn get_display_name(&self, model_id: &str) -> Option<String> {
-        let (display_name, _, _) = self.resolve(model_id);
-        display_name
+        self.resolve(model_id).display_name
     }
 
     /// Get the display suffix from any matching context modifier.
     /// Used to append modifier info (e.g., " 1M") to upstream fallback display names
     /// when the model itself is not recognized by our config.
     pub fn get_display_suffix(&self, model_id: &str) -> Option<String> {
-        let (_, _, suffix) = self.resolve(model_id);
-        suffix
+        self.resolve(model_id).modifier_suffix
     }
 
     /// Create default model configuration file with minimal template
@@ -270,6 +281,7 @@ impl ModelConfig {
              # pattern = \"my-model\"\n\
              # display_name = \"My Model\"\n\
              # context_limit = 128000\n\
+             # modifier_policy = \"inherit\" # or \"ignore\" to keep this entry unchanged\n\
              \n\
              # Context modifiers override context limits and append suffix to display names\n\
              # They are matched independently, enabling composition:\n\
@@ -302,21 +314,25 @@ impl Default for ModelConfig {
                     pattern: "glm-4.5".to_string(),
                     display_name: "GLM-4.5".to_string(),
                     context_limit: 128_000,
+                    modifier_policy: ModifierPolicy::Inherit,
                 },
                 ModelEntry {
                     pattern: "kimi-k2-turbo".to_string(),
                     display_name: "Kimi K2 Turbo".to_string(),
                     context_limit: 128_000,
+                    modifier_policy: ModifierPolicy::Inherit,
                 },
                 ModelEntry {
                     pattern: "kimi-k2".to_string(),
                     display_name: "Kimi K2".to_string(),
                     context_limit: 128_000,
+                    modifier_policy: ModifierPolicy::Inherit,
                 },
                 ModelEntry {
                     pattern: "qwen3-coder".to_string(),
                     display_name: "Qwen Coder".to_string(),
                     context_limit: 256_000,
+                    modifier_policy: ModifierPolicy::Inherit,
                 },
             ],
             context_modifiers: vec![ContextModifier {
@@ -325,5 +341,82 @@ impl Default for ModelConfig {
                 context_limit: 1_000_000,
             }],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(policy: ModifierPolicy) -> ModelConfig {
+        ModelConfig {
+            model_entries: vec![ModelEntry {
+                pattern: "claude-opus-4-8".to_string(),
+                display_name: "gpt-5.6-sol".to_string(),
+                context_limit: 272_000,
+                modifier_policy: policy,
+            }],
+            context_modifiers: vec![ContextModifier {
+                pattern: "[1m]".to_string(),
+                display_suffix: " 1M".to_string(),
+                context_limit: 1_000_000,
+            }],
+        }
+    }
+
+    #[test]
+    fn inherit_applies_matching_modifier() {
+        let config = config(ModifierPolicy::Inherit);
+        assert_eq!(
+            config.get_display_name("claude-opus-4-8[1m]"),
+            Some("gpt-5.6-sol 1M".to_string())
+        );
+        assert_eq!(config.get_context_limit("claude-opus-4-8[1m]"), 1_000_000);
+    }
+
+    #[test]
+    fn ignore_keeps_explicit_model_values() {
+        let config = config(ModifierPolicy::Ignore);
+        assert_eq!(
+            config.get_display_name("CLAUDE-OPUS-4-8[1M]"),
+            Some("gpt-5.6-sol".to_string())
+        );
+        assert_eq!(config.get_context_limit("CLAUDE-OPUS-4-8[1M]"), 272_000);
+        assert_eq!(config.get_display_suffix("CLAUDE-OPUS-4-8[1M]"), None);
+    }
+
+    #[test]
+    fn modifier_only_match_remains_supported() {
+        let config = config(ModifierPolicy::Ignore);
+        assert_eq!(config.get_display_name("unknown[1m]"), None);
+        assert_eq!(config.get_display_suffix("unknown[1m]"), Some(" 1M".into()));
+        assert_eq!(config.get_context_limit("unknown[1m]"), 1_000_000);
+    }
+
+    #[test]
+    fn first_explicit_entry_keeps_priority() {
+        let mut config = config(ModifierPolicy::Ignore);
+        config.model_entries.insert(
+            0,
+            ModelEntry {
+                pattern: "claude-opus".into(),
+                display_name: "First".into(),
+                context_limit: 123_000,
+                modifier_policy: ModifierPolicy::Ignore,
+            },
+        );
+        assert_eq!(
+            config.get_display_name("claude-opus-4-8[1m]"),
+            Some("First".into())
+        );
+        assert_eq!(config.get_context_limit("claude-opus-4-8[1m]"), 123_000);
+    }
+
+    #[test]
+    fn missing_policy_deserializes_as_inherit() {
+        let entry: ModelEntry =
+            toml::from_str("pattern = 'legacy'\ndisplay_name = 'Legacy'\ncontext_limit = 200000")
+                .unwrap();
+        assert_eq!(entry.modifier_policy, ModifierPolicy::Inherit);
     }
 }

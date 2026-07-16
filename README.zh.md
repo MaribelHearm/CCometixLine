@@ -211,7 +211,17 @@ ccline --patch ~/.local/share/fnm/node-versions/v24.4.1/installation/lib/node_mo
 
 ### 上下文窗口显示
 
-基于转录文件分析的令牌使用百分比，包含上下文限制跟踪。
+优先使用 Claude Code 原生 `context_window` 遥测，缺失时回退到转录文件 usage。原生百分比会先还原为活跃 token，再按 `models.toml` 中的有效上限重新计算。
+
+上下文段落选项：
+
+```toml
+[segments.options]
+token_source = "auto" # auto、native 或 usage
+show_compaction_count = false
+```
+
+启用压缩计数后，CCometixLine 会读取 `PostCompact` hook 写入 `CCLINE_COMPACTION_STATE_DIR` 或 `~/.claude/ccline/state/compactions` 的状态。
 
 ## 配置
 
@@ -250,6 +260,14 @@ context_limit = 128000
 pattern = "kimi-k2"
 display_name = "Kimi K2"
 context_limit = 128000
+
+# 当路由模型 ID 包含通用修饰符，但该明确规则必须保留自己的显示名称和
+# 有效上下文上限时，使用 "ignore"。
+[[models]]
+pattern = "claude-opus-4-8"
+display_name = "my-routed-model"
+context_limit = 272000
+modifier_policy = "ignore" # 默认值："inherit"
 
 # 上下文修饰符：独立匹配，可与模型条目组合使用
 # 覆盖 context_limit 并将 display_suffix 追加到显示名称

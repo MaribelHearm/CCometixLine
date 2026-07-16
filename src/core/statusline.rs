@@ -486,7 +486,17 @@ pub fn collect_all_segments(
                 segment.collect(input)
             }
             crate::config::SegmentId::ContextWindow => {
-                let segment = ContextWindowSegment::new();
+                let token_source = segment_config
+                    .options
+                    .get("token_source")
+                    .and_then(|value| value.as_str());
+                let show_compaction_count = segment_config
+                    .options
+                    .get("show_compaction_count")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let segment =
+                    ContextWindowSegment::with_options(token_source, show_compaction_count);
                 segment.collect(input)
             }
             crate::config::SegmentId::Usage => {

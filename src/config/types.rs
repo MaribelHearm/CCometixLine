@@ -110,11 +110,23 @@ pub struct OutputStyle {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ContextWindowTelemetry {
+    #[serde(default)]
+    pub context_window_size: Option<f64>,
+    #[serde(default)]
+    pub used_percentage: Option<f64>,
+}
+
 #[derive(Deserialize)]
 pub struct InputData {
     pub model: Model,
     pub workspace: Workspace,
     pub transcript_path: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub context_window: Option<ContextWindowTelemetry>,
     pub cost: Option<Cost>,
     pub output_style: Option<OutputStyle>,
 }

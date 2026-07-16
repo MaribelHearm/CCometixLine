@@ -219,7 +219,17 @@ Shows simplified Claude model names:
 
 ### Context Window Display
 
-Token usage percentage based on transcript analysis with context limit tracking.
+Uses Claude Code's native `context_window` telemetry when available and falls back to transcript usage. Native percentages are converted back to active tokens, then recalculated against the effective limit from `models.toml`.
+
+Context segment options:
+
+```toml
+[segments.options]
+token_source = "auto" # auto, native, or usage
+show_compaction_count = false
+```
+
+When compaction counting is enabled, CCometixLine reads the state written by a `PostCompact` hook from `CCLINE_COMPACTION_STATE_DIR` or `~/.claude/ccline/state/compactions`.
 
 ## Configuration
 
@@ -258,6 +268,14 @@ context_limit = 128000
 pattern = "kimi-k2"
 display_name = "Kimi K2"
 context_limit = 128000
+
+# Use "ignore" when a routing model ID contains a generic modifier but this
+# explicit entry must keep its own display name and effective context limit.
+[[models]]
+pattern = "claude-opus-4-8"
+display_name = "my-routed-model"
+context_limit = 272000
+modifier_policy = "ignore" # default: "inherit"
 
 # Context modifiers: matched independently and composable with model entries
 # Overrides context_limit and appends display_suffix to the display name
